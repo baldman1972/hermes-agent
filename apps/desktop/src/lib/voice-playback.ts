@@ -540,6 +540,132 @@ export async function startSpeechStream(options: VoicePlaybackOptions): Promise<
   return session
 }
 
+/**
+ * Per-sentence streaming fallback for providers such as Edge that expose only
+ * complete audio files. It keeps the same append/finish contract as the PCM
+ * session, but starts a normal /audio/speak request as soon as a sentence is
+ * complete instead of waiting for the full assistant reply.
+ */
+export function startFallbackSpeechStream(options: VoicePlaybackOptions): SpeechStreamSession {
+  stopVoicePlayback()
+
+  const ownSequence = sequence
+  const isCurrent = () => ownSequence === sequence
+  let buffer = ''
+  let finished = false
+  let pumping = false
+  let settled = false
+  let started = false
+  const queue: string[] = []
+
+  let settle: (value: 'done' | 'fallback') => void = () => undefined
+
+  const done = new Promise<'done' | 'fallback'>(resolve => {
+    settle = value => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+
+      if (isCurrent()) {
+        currentStop = null
+        currentAudio = null
+        setVoicePlaybackState(currentState('idle'))
+      }
+
+      resolve(value)
+    }
+  })
+
+  const installStop = () => {
+    currentStop = () => settle('done')
+  }
+
+  const pump = async () => {
+    if (pumping || settled) {
+      return
+    }
+
+    pumping = true
+
+    try {
+      while (queue.length > 0 && !settled) {
+        const sentence = queue.shift()!
+
+        try {
+          const played = await playSpeechDataUrl(sentence, options, isCurrent)
+          started ||= played
+        } catch {
+          // The provider failed for this sentence. Do not fall back to the
+          // whole reply: that recreates the latency this session exists to fix.
+          settle('done')
+
+          return
+        }
+
+        if (!isCurrent()) {
+          settle('done')
+
+          return
+        }
+
+        installStop()
+      }
+
+      if (finished && queue.length === 0) {
+        settle(started ? 'done' : 'fallback')
+      }
+    } finally {
+      pumping = false
+
+      if (!settled && queue.length > 0) {
+        void pump()
+      } else if (!settled && finished) {
+        settle(started ? 'done' : 'fallback')
+      }
+    }
+  }
+
+  const ingest = (flush: boolean) => {
+    const cut = cutSentences(buffer, flush, 1)
+    buffer = cut.rest
+
+    for (const sentence of cut.sentences) {
+      const speakable = sanitizeTextForSpeech(sentence)
+
+      if (speakable) {
+        queue.push(speakable)
+      }
+    }
+
+    if (queue.length > 0) {
+      void pump()
+    } else if (flush && finished && !pumping) {
+      settle(started ? 'done' : 'fallback')
+    }
+  }
+
+  setVoicePlaybackState(currentState('preparing', options))
+  installStop()
+
+  return {
+    append: text => {
+      if (text && !finished && !settled) {
+        buffer += text
+        ingest(false)
+      }
+    },
+    finish: () => {
+      if (!finished && !settled) {
+        finished = true
+        ingest(true)
+      }
+    },
+    done
+  }
+}
+
 /** One-shot playback of complete text over the streaming WS. */
 function playSpeechStream(wsUrl: string, text: string, options: VoicePlaybackOptions): Promise<'fallback' | 'played'> {
   const session = openSpeechStream(wsUrl, options)

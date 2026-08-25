@@ -5,8 +5,8 @@ import { startThinkingSound, stopThinkingSound } from '@/lib/thinking-sound'
 import { monitorSpeechDuringPlayback } from '@/lib/voice-barge-in'
 import {
   markVoicePlaybackInterrupted,
-  playSpeechText,
   type SpeechStreamSession,
+  startFallbackSpeechStream,
   startSpeechStream,
   stopVoicePlayback
 } from '@/lib/voice-playback'
@@ -433,51 +433,39 @@ export function useVoiceConversation({
     [pendingResponse]
   )
 
-  /** Whole-text fallback: wait for the reply to complete, then speak it. */
-  const awaitFallbackSpeech = useCallback(
+  /**
+   * Edge and other file-only TTS providers cannot serve PCM over the speech
+   * socket. Keep their fallback live: queue completed sentences as reply deltas
+   * arrive instead of waiting for the whole message and issuing one large TTS
+   * request at the end.
+   */
+  const openFallbackSpeech = useCallback(
     (responseId: string) => {
-      const poll = () => {
-        if (responseIdRef.current !== responseId) {
-          return
-        }
+      const session = startFallbackSpeechStream({ source: 'voice-conversation' })
 
-        const response = pendingResponse()
+      if (responseIdRef.current !== responseId) {
+        stopVoicePlayback()
 
-        if (!response || response.id !== responseId) {
-          settleAfterSpeech(false)
-
-          return
-        }
-
-        if (response.pending || busyRef.current) {
-          window.setTimeout(poll, 250)
-
-          return
-        }
-
-        // The full-duplex monitor is normally already live (armed at submit);
-        // this is a safety net for read-aloud-style entries into the loop.
-        ensureBargeMonitor()
-
-        const playback = playSpeechText(response.text, { source: 'voice-conversation' })
-        // playSpeechText performs its normal cleanup synchronously before
-        // returning. Capture the sequence after that internal increment so
-        // only a later, external stop suppresses the next listen cycle.
-        speechStartSequenceRef.current = $voicePlayback.get().sequence
-
-        void playback
-          .catch(error => notifyError(error, voiceCopy.playbackFailed))
-          .finally(() => {
-            if (responseIdRef.current === responseId) {
-              awaitingSpokenResponseRef.current = false
-              settleAfterSpeech(bargedRef.current)
-            }
-          })
+        return
       }
 
-      poll()
+      speechStartSequenceRef.current = $voicePlayback.get().sequence
+      speechSessionRef.current = session
+      const feedTimer = window.setInterval(() => feedSpeechSession(responseId), 150)
+      feedSpeechSession(responseId)
+
+      void session.done
+        .catch(error => notifyError(error, voiceCopy.playbackFailed))
+        .finally(() => {
+          window.clearInterval(feedTimer)
+
+          if (responseIdRef.current === responseId) {
+            awaitingSpokenResponseRef.current = false
+            settleAfterSpeech(bargedRef.current)
+          }
+        })
     },
-    [ensureBargeMonitor, pendingResponse, settleAfterSpeech, voiceCopy.playbackFailed]
+    [feedSpeechSession, settleAfterSpeech, voiceCopy.playbackFailed]
   )
 
   /**
@@ -522,9 +510,10 @@ export function useVoiceConversation({
             return
           }
 
-          // No streaming backend/provider: speak the whole reply once it lands.
+          // No streaming backend/provider: retain the live delta contract via
+          // the per-sentence file-audio fallback (Edge and similar providers).
           speechSessionRef.current = null
-          awaitFallbackSpeech(responseId)
+          openFallbackSpeech(responseId)
 
           return
         }
@@ -560,7 +549,7 @@ export function useVoiceConversation({
         }
 
         if (outcome === 'fallback') {
-          awaitFallbackSpeech(responseId)
+          openFallbackSpeech(responseId)
 
           return
         }
@@ -569,7 +558,7 @@ export function useVoiceConversation({
         settleAfterSpeech(bargedRef.current)
       })()
     },
-    [awaitFallbackSpeech, ensureBargeMonitor, feedSpeechSession, settleAfterSpeech]
+    [ensureBargeMonitor, feedSpeechSession, openFallbackSpeech, settleAfterSpeech]
   )
 
   const start = useCallback(async () => {

@@ -311,7 +311,11 @@ export async function synthesizeSpeechClientDirect(tts: DirectTtsConfig, text: s
 const SENTENCE_BOUNDARY_RE = /[.!?…。！？]+["'”’)\]]*\s+/g
 const MIN_SENTENCE_CHARS = 24
 
-export function cutSentences(buffer: string, flush: boolean): { sentences: string[]; rest: string } {
+export function cutSentences(
+  buffer: string,
+  flush: boolean,
+  minSentenceChars = MIN_SENTENCE_CHARS
+): { sentences: string[]; rest: string } {
   const sentences: string[] = []
   let rest = buffer
   let start = 0
@@ -325,8 +329,9 @@ export function cutSentences(buffer: string, flush: boolean): { sentences: strin
     const candidate = buffer.slice(start, end).trim()
 
     // Too-short fragments ("e.g. ", "1. ") stay buffered so we don't fire a
-    // provider call per abbreviation — unless a later boundary extends them.
-    if (candidate.length >= MIN_SENTENCE_CHARS) {
+    // provider call per abbreviation — unless the caller explicitly prefers
+    // immediate first-sentence speech for the Edge fallback path.
+    if (candidate.length >= minSentenceChars) {
       sentences.push(candidate)
       start = end
     }

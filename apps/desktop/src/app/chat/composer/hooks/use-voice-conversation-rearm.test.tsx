@@ -23,6 +23,28 @@ const mocks = vi.hoisted(() => {
     return Promise.resolve(true)
   })
 
+  let resolveFallbackSpeech: null | ((outcome: 'done' | 'fallback') => void) = null
+
+  let fallbackSession: {
+    append: ReturnType<typeof vi.fn>
+    done: Promise<'done' | 'fallback'>
+    finish: ReturnType<typeof vi.fn>
+  }
+
+  const resetFallbackSession = () => {
+    fallbackSession = {
+      append: vi.fn(),
+      done: new Promise<'done' | 'fallback'>(resolve => {
+        resolveFallbackSpeech = resolve
+      }),
+      finish: vi.fn()
+    }
+  }
+
+  resetFallbackSession()
+
+  const startFallbackSpeechStream = vi.fn(() => fallbackSession)
+
   const handle = {
     cancel: vi.fn(),
     start: vi.fn(async (options: { onSilence: () => void }) => {
@@ -45,12 +67,20 @@ const mocks = vi.hoisted(() => {
     finishSpeech(outcome: 'done' | 'fallback') {
       resolveSpeech?.(outcome)
     },
+    finishFallbackSpeech(outcome: 'done' | 'fallback') {
+      resolveFallbackSpeech?.(outcome)
+    },
+    get fallbackSession() {
+      return fallbackSession
+    },
     handle,
     playSpeechText,
     resetSpeechMocks() {
       deferStreamStart = false
+      resolveFallbackSpeech = null
       resolveStreamStart = null
       resolveSpeech = null
+      resetFallbackSession()
       streamAvailable = true
     },
     startSpeechStream: vi.fn(async () => {
@@ -75,6 +105,7 @@ const mocks = vi.hoisted(() => {
         finish: vi.fn()
       }
     }),
+    startFallbackSpeechStream,
     stopVoicePlayback,
     triggerSilence() {
       onSilence?.()
@@ -96,6 +127,7 @@ vi.mock('@/lib/voice-barge-in', () => ({
 vi.mock('@/lib/voice-playback', () => ({
   markVoicePlaybackInterrupted: vi.fn(),
   playSpeechText: mocks.playSpeechText,
+  startFallbackSpeechStream: mocks.startFallbackSpeechStream,
   startSpeechStream: mocks.startSpeechStream,
   stopVoicePlayback: mocks.stopVoicePlayback
 }))
@@ -138,6 +170,25 @@ function renderRearmConversation(responseId: string, responseText: string) {
         enabled,
         onSubmit: async () => {
           response = { id: responseId, pending: false, text: responseText }
+        },
+        onTranscribeAudio: async () => 'Hello',
+        pendingResponse: () => response
+      }),
+    { initialProps: { enabled: false } }
+  )
+}
+
+function renderPendingFallbackConversation(responseId: string, responseText: string) {
+  let response: null | { id: string; pending: boolean; text: string } = null
+
+  return renderHook(
+    ({ enabled }) =>
+      useVoiceConversation({
+        busy: false,
+        consumePendingResponse: vi.fn(),
+        enabled,
+        onSubmit: async () => {
+          response = { id: responseId, pending: true, text: responseText }
         },
         onTranscribeAudio: async () => 'Hello',
         pendingResponse: () => response
@@ -226,6 +277,18 @@ describe('useVoiceConversation playback rearm', () => {
     expect(mocks.handle.start).toHaveBeenCalledTimes(1)
   })
 
+  it('streams the first Edge fallback sentence before the reply completes', async () => {
+    mocks.useFallbackSpeech()
+    const hook = renderPendingFallbackConversation('reply-edge-live', 'Первое предложение уже готово. ')
+
+    await beginReply(hook)
+
+    await waitFor(() => expect(mocks.startFallbackSpeechStream).toHaveBeenCalledWith({ source: 'voice-conversation' }))
+    expect(mocks.fallbackSession.append).toHaveBeenCalledWith('Первое предложение уже готово. ')
+    expect(mocks.fallbackSession.finish).not.toHaveBeenCalled()
+    expect(mocks.playSpeechText).not.toHaveBeenCalled()
+  })
+
   it('does not re-arm after an external Stop during streaming playback', async () => {
     const hook = renderRearmConversation('reply-stopped', 'Playing now')
 
@@ -247,11 +310,14 @@ describe('useVoiceConversation playback rearm', () => {
 
     await beginReply(hook)
 
-    await waitFor(() =>
-      expect(mocks.playSpeechText).toHaveBeenCalledWith('Fallback reply', {
-        source: 'voice-conversation'
-      })
-    )
+    await waitFor(() => expect(mocks.startFallbackSpeechStream).toHaveBeenCalledWith({ source: 'voice-conversation' }))
+    expect(mocks.fallbackSession.append).toHaveBeenCalledWith('Fallback reply')
+    expect(mocks.fallbackSession.finish).toHaveBeenCalled()
+
+    await act(async () => {
+      mocks.finishFallbackSpeech('done')
+    })
+
     await waitFor(() => expect(mocks.handle.start).toHaveBeenCalledTimes(2))
     expect(hook.result.current.status).toBe('listening')
   })

@@ -261,6 +261,13 @@ describe('cutSentences', () => {
     expect(rest).toBe('e.g. it continues')
   })
 
+  it('emits a short complete Russian sentence when the caller opts into immediate speech', () => {
+    const { sentences, rest } = cutSentences('Вижу. Следующее предложение ещё печатается', false, 1)
+
+    expect(sentences).toEqual(['Вижу.'])
+    expect(rest).toBe('Следующее предложение ещё печатается')
+  })
+
   it('flush drains everything including the tail', () => {
     const { sentences, rest } = cutSentences('First complete sentence right here. tail bit', true)
 
