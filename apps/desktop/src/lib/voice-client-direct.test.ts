@@ -268,6 +268,13 @@ describe('cutSentences', () => {
     expect(rest).toBe('Следующее предложение ещё печатается')
   })
 
+  it('emits a terminal Edge fallback sentence before the next whitespace delta arrives', () => {
+    const { sentences, rest } = cutSentences('Вижу.', false, 1, true)
+
+    expect(sentences).toEqual(['Вижу.'])
+    expect(rest).toBe('')
+  })
+
   it('flush drains everything including the tail', () => {
     const { sentences, rest } = cutSentences('First complete sentence right here. tail bit', true)
 

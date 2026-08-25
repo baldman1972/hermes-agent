@@ -309,12 +309,14 @@ export async function synthesizeSpeechClientDirect(tts: DirectTtsConfig, text: s
 // ---------------------------------------------------------------------------
 
 const SENTENCE_BOUNDARY_RE = /[.!?…。！？]+["'”’)\]]*\s+/g
+const TRAILING_SENTENCE_BOUNDARY_RE = /[.!?…。！？]+["'”’)\]]*$/
 const MIN_SENTENCE_CHARS = 24
 
 export function cutSentences(
   buffer: string,
   flush: boolean,
-  minSentenceChars = MIN_SENTENCE_CHARS
+  minSentenceChars = MIN_SENTENCE_CHARS,
+  emitTrailingSentence = false
 ): { sentences: string[]; rest: string } {
   const sentences: string[] = []
   let rest = buffer
@@ -337,6 +339,17 @@ export function cutSentences(
     }
 
     match = SENTENCE_BOUNDARY_RE.exec(buffer)
+  }
+
+  // Edge returns complete audio files rather than PCM, so its fallback must
+  // start synthesis the moment a delta itself ends with a sentence boundary.
+  // Direct/PCM paths retain the whitespace requirement above to avoid treating
+  // an abbreviation split across deltas as a complete sentence.
+  const trailing = buffer.slice(start).trim()
+
+  if (emitTrailingSentence && trailing.length >= minSentenceChars && TRAILING_SENTENCE_BOUNDARY_RE.test(trailing)) {
+    sentences.push(trailing)
+    start = buffer.length
   }
 
   rest = buffer.slice(start)

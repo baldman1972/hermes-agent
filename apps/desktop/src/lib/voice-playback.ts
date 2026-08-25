@@ -628,7 +628,7 @@ export function startFallbackSpeechStream(options: VoicePlaybackOptions): Speech
   }
 
   const ingest = (flush: boolean) => {
-    const cut = cutSentences(buffer, flush, 1)
+    const cut = cutSentences(buffer, flush, 1, true)
     buffer = cut.rest
 
     for (const sentence of cut.sentences) {
