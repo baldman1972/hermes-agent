@@ -29,6 +29,11 @@ const stopVoicePlayback = vi.fn()
 vi.mock('@/lib/voice-playback', () => ({
   markVoicePlaybackInterrupted: () => markVoicePlaybackInterrupted(),
   playSpeechText: vi.fn(async () => true),
+  startFallbackSpeechStream: vi.fn(() => ({
+    append: vi.fn(),
+    done: Promise.resolve(),
+    finish: vi.fn()
+  })),
   startSpeechStream: vi.fn(async () => null),
   stopVoicePlayback: () => stopVoicePlayback()
 }))
@@ -76,7 +81,13 @@ interface HookProps {
 }
 
 function renderConversation(
-  overrides: { onInterrupt?: () => void; onSubmit?: (text: string) => Promise<void> | void; transcript?: string } = {}
+  overrides: {
+    onInterrupt?: () => void
+    onSubmit?: (text: string) => Promise<void> | void
+    onTranscribeAudio?: (audio: Blob) => Promise<string>
+    pendingResponse?: () => { id: string; pending: boolean; text: string } | null
+    transcript?: string
+  } = {}
 ) {
   const onInterrupt = overrides.onInterrupt ?? vi.fn()
 
@@ -97,9 +108,11 @@ function renderConversation(
   // ones are barge captures (the overridable transcript).
   let transcriptions = 0
 
-  const onTranscribeAudio = vi.fn(async () =>
+  const defaultOnTranscribeAudio = vi.fn(async () =>
     transcriptions++ === 0 ? 'kick off the task' : (overrides.transcript ?? 'and another thing')
   )
+
+  const onTranscribeAudio = overrides.onTranscribeAudio ?? defaultOnTranscribeAudio
 
   const hook = renderHook(
     ({ busy, onSubmit: submit }: HookProps) =>
@@ -111,7 +124,7 @@ function renderConversation(
         onStopWord,
         onSubmit: submit,
         onTranscribeAudio,
-        pendingResponse: () => null
+        pendingResponse: overrides.pendingResponse ?? (() => null)
       }),
     { initialProps: { busy: false, onSubmit } }
   )
@@ -150,6 +163,26 @@ describe('useVoiceConversation full-duplex barge-in', () => {
   })
 
   afterEach(cleanup)
+
+  it('keeps a thought open for five seconds while explicit stop ends it immediately', async () => {
+    const { hook } = renderConversation()
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    await waitFor(() => expect(hook.result.current.status).toBe('listening'))
+    expect(micHandle.start).toHaveBeenCalledWith(expect.objectContaining({ silenceMs: 5_000 }))
+
+    micHandle.stop.mockResolvedValueOnce({
+      audio: new Blob(['q'], { type: 'audio/webm' }),
+      durationMs: 900,
+      heardSpeech: true
+    })
+    await act(async () => {
+      hook.result.current.stopTurn()
+    })
+    expect(micHandle.stop).toHaveBeenCalledTimes(1)
+  })
 
   it('arms the barge monitor during generation (before any reply audio exists)', async () => {
     const { hook } = renderConversation()
@@ -191,6 +224,52 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     })
 
     await waitFor(() => expect(onInterrupt).toHaveBeenCalledTimes(1))
+  })
+
+  it('does not re-arm playback capture while the interrupted utterance is still transcribing', async () => {
+    let resolveBarge: ((text: string) => void) | undefined
+
+    const bargeTranscript = new Promise<string>(resolve => {
+      resolveBarge = resolve
+    })
+
+    const onTranscribeAudio = vi
+      .fn<(...args: [Blob]) => Promise<string>>()
+      .mockResolvedValueOnce('kick off the task')
+      .mockReturnValueOnce(bargeTranscript)
+
+    let replyReady = false
+
+    const pendingResponse = () =>
+      replyReady ? { id: 'stale-reply', pending: false, text: 'This reply arrived during STT.' } : null
+
+    const { hook, onSubmit } = renderConversation({ onTranscribeAudio, pendingResponse })
+
+    await enterThinking(hook)
+    await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
+    const armed = monitorCalls.length
+    const monitor = monitorCalls.at(-1)
+
+    act(() => {
+      monitor?.onSpeech()
+      monitor?.onUtterance?.(new Blob(['first'], { type: 'audio/webm' }))
+    })
+    await waitFor(() => expect(onTranscribeAudio).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(hook.result.current.status).toBe('transcribing'))
+
+    // The stale model reply can complete while STT is in flight. It must not
+    // start playback or arm a second recorder until the captured text is known.
+    replyReady = true
+    act(() => {
+      hook.rerender({ busy: false, onSubmit })
+    })
+    await Promise.resolve()
+    expect(hook.result.current.status).toBe('transcribing')
+    expect(monitorCalls).toHaveLength(armed)
+
+    await act(async () => {
+      resolveBarge?.('I want to check how the system holds the thought')
+    })
   })
 
   it('uses the latest submit callback after a barge capture settles', async () => {

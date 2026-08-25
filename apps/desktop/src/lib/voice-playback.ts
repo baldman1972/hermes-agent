@@ -15,6 +15,7 @@ import {
 } from '@/store/voice-playback'
 
 import { sanitizeTextForSpeech } from './speech-text'
+import { traceVoiceTimeline } from './voice-timeline'
 
 // Free Edge TTS occasionally hands back audio that never fires `playing`/`ended`
 // nor `error` — leaving voice mode stuck "speaking" forever. Reject if playback
@@ -681,6 +682,7 @@ async function playSpeechDataUrl(
   isCurrent: () => boolean
 ): Promise<boolean> {
   const response = await speakText(speakableText)
+  traceVoiceTimeline('tts_audio_ready', { chars: speakableText.length })
 
   if (!isCurrent()) {
     return false
@@ -733,6 +735,7 @@ async function playSpeechDataUrl(
 
     audio.addEventListener('ended', onEnded, { once: true })
     audio.addEventListener('error', onError, { once: true })
+    audio.addEventListener('playing', () => traceVoiceTimeline('playback_start'), { once: true })
     audio.addEventListener('timeupdate', armStall)
     armStall()
     // A wake-word-started turn has no user gesture, so the autoplay policy can
@@ -768,6 +771,7 @@ export async function playSpeechText(text: string, options: VoicePlaybackOptions
     return false
   }
 
+  traceVoiceTimeline('tts_request', { chars: speakableText.length })
   const ownSequence = sequence
   const isCurrent = () => ownSequence === sequence
 

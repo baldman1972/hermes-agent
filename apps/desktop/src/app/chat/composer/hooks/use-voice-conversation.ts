@@ -11,6 +11,8 @@ import {
   stopVoicePlayback
 } from '@/lib/voice-playback'
 import { isVoiceStopCommand } from '@/lib/voice-stop-word'
+import { traceVoiceTimeline } from '@/lib/voice-timeline'
+import { VOICE_TURN_SILENCE_MS } from '@/lib/voice-turn-policy'
 import { notify, notifyError } from '@/store/notifications'
 import { $voicePlayback } from '@/store/voice-playback'
 
@@ -148,6 +150,7 @@ export function useVoiceConversation({
       }
 
       turnClosingRef.current = true
+      traceVoiceTimeline(forceTranscribe ? 'endpoint_explicit' : 'endpoint_silence')
       clearTurnTimeout()
       setStatus('transcribing')
 
@@ -165,7 +168,9 @@ export function useVoiceConversation({
         }
 
         try {
+          traceVoiceTimeline('stt_start', { mode: 'normal' })
           const transcript = (await onTranscribeAudio(result.audio)).trim()
+          traceVoiceTimeline('stt_done', { chars: transcript.length, mode: 'normal' })
 
           if (!transcript) {
             if (enabledRef.current) {
@@ -205,6 +210,7 @@ export function useVoiceConversation({
             return
           }
 
+          traceVoiceTimeline('submit_accepted', { chars: transcript.length, mode: 'normal' })
           setStatus('thinking')
         } catch (error) {
           notifyError(error, voiceCopy.transcriptionFailed)
@@ -255,7 +261,7 @@ export function useVoiceConversation({
       // VAD tuning mirrors `tools.voice_mode` defaults so the browser loop matches the CLI.
       await handle.start({
         silenceLevel: 0.075,
-        silenceMs: 1_250,
+        silenceMs: VOICE_TURN_SILENCE_MS,
         idleSilenceMs: 12_000,
         onError: error => {
           notifyError(error, voiceCopy.microphoneFailed)
@@ -264,6 +270,7 @@ export function useVoiceConversation({
         },
         onSilence: () => void handleTurn()
       })
+      traceVoiceTimeline('capture_start', { silence_ms: VOICE_TURN_SILENCE_MS })
       setStatus('listening')
       // Clear any prior turn-timeout before arming a fresh one. Each listen
       // cycle reassigns turnTimeoutRef; without clearing first, a stale 60s
@@ -343,7 +350,9 @@ export function useVoiceConversation({
       setStatus('transcribing')
 
       try {
+        traceVoiceTimeline('stt_start', { mode: 'barge' })
         const transcript = (await onTranscribeAudio(audio)).trim()
+        traceVoiceTimeline('stt_done', { chars: transcript.length, mode: 'barge' })
 
         if (!transcript) {
           resumeListening()
@@ -390,6 +399,7 @@ export function useVoiceConversation({
           return
         }
 
+        traceVoiceTimeline('submit_accepted', { chars: transcript.length, mode: 'barge' })
         setStatus('thinking')
       } catch (error) {
         notifyError(error, voiceCopy.transcriptionFailed)
@@ -437,9 +447,10 @@ export function useVoiceConversation({
         // cancellation only after STT has produced non-empty replacement text.
       },
       onUtterance: audio => {
-        bargeCapturePendingRef.current = false
         stopBargeMonitorRef.current = null
-        void submitCapturedUtterance(audio)
+        void submitCapturedUtterance(audio).finally(() => {
+          bargeCapturePendingRef.current = false
+        })
       }
     })
   }, [submitCapturedUtterance])
@@ -515,7 +526,11 @@ export function useVoiceConversation({
   const openLiveSpeech = useCallback(
     (responseId: string) => {
       const sequenceBeforeStart = $voicePlayback.get().sequence
+      const initialResponse = pendingResponse()
 
+      traceVoiceTimeline('llm_text_available', {
+        chars: initialResponse?.id === responseId ? initialResponse.text.length : 0
+      })
       responseIdRef.current = responseId
       spokenSourceLengthRef.current = 0
       setStatus('speaking')
@@ -597,7 +612,7 @@ export function useVoiceConversation({
         settleAfterSpeech(bargedRef.current)
       })()
     },
-    [ensureBargeMonitor, feedSpeechSession, openFallbackSpeech, settleAfterSpeech]
+    [ensureBargeMonitor, feedSpeechSession, openFallbackSpeech, pendingResponse, settleAfterSpeech]
   )
 
   const start = useCallback(async () => {
@@ -711,6 +726,13 @@ export function useVoiceConversation({
     }
 
     if (awaitingSpokenResponseRef.current && status !== 'speaking') {
+      // A completed model reply can arrive while an interruption is still in
+      // STT. Keep ownership with that captured utterance: opening playback here
+      // would re-arm a second recorder and orphan the first transcription.
+      if (bargeCapturePendingRef.current) {
+        return
+      }
+
       // Generation phase: the turn is in flight but no reply audio exists
       // yet. Keep the mic live so speech can interrupt the model mid-
       // generation (full-duplex) instead of going deaf until playback.
