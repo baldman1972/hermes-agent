@@ -32,7 +32,7 @@ interface VoiceConversationOptions {
    *  Fired when the user speaks while the model is still generating. */
   onInterrupt?: () => Promise<void> | void
   onStopWord?: () => void
-  onSubmit: (text: string) => Promise<void> | void
+  onSubmit: (text: string) => Promise<boolean | void> | boolean | void
   onTranscribeAudio?: (audio: Blob) => Promise<string>
   pendingResponse: () => PendingVoiceResponse | null
   consumePendingResponse: () => void
@@ -80,6 +80,12 @@ export function useVoiceConversation({
   const wasEnabledRef = useRef(enabled)
   const onStopWordRef = useRef(onStopWord)
   const onInterruptRef = useRef(onInterrupt)
+  const onSubmitRef = useRef(onSubmit)
+
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  useEffect(() => {
+    onSubmitRef.current = onSubmit
+  }, [onSubmit])
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
@@ -185,7 +191,20 @@ export function useVoiceConversation({
 
           awaitingSpokenResponseRef.current = true
           dropSpeechSession()
-          await onSubmit(transcript)
+          const accepted = await onSubmitRef.current(transcript)
+
+          if (accepted === false) {
+            awaitingSpokenResponseRef.current = false
+
+            if (enabledRef.current && !mutedRef.current && !busyRef.current) {
+              pendingStartRef.current = true
+            }
+
+            setStatus('idle')
+
+            return
+          }
+
           setStatus('thinking')
         } catch (error) {
           notifyError(error, voiceCopy.transcriptionFailed)
@@ -200,7 +219,7 @@ export function useVoiceConversation({
         turnClosingRef.current = false
       }
     },
-    [handle, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [handle, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   const startListening = useCallback(async () => {
@@ -343,8 +362,16 @@ export function useVoiceConversation({
           return
         }
 
-        // A generation-phase barge interrupted the in-flight turn; the submit
-        // path refuses while `busy`, so wait for the interrupt to settle.
+        // A generation-phase barge replaces the in-flight turn only after we
+        // have a complete, non-empty transcription. Cancelling at the first
+        // 300ms of audio turns ordinary follow-on speech into a cascade of
+        // lost, interrupted prompts before the person has finished speaking.
+        if (busyRef.current) {
+          await onInterruptRef.current?.()
+        }
+
+        // The submit path refuses while `busy`, so wait for the now-requested
+        // interrupt to settle before sending this single replacement turn.
         const deadline = Date.now() + INTERRUPT_SETTLE_TIMEOUT_MS
 
         while (busyRef.current && Date.now() < deadline) {
@@ -354,14 +381,22 @@ export function useVoiceConversation({
         awaitingSpokenResponseRef.current = true
         dropSpeechSession()
         consumePendingResponse()
-        await onSubmit(transcript)
+        const accepted = await onSubmitRef.current(transcript)
+
+        if (accepted === false) {
+          awaitingSpokenResponseRef.current = false
+          resumeListening()
+
+          return
+        }
+
         setStatus('thinking')
       } catch (error) {
         notifyError(error, voiceCopy.transcriptionFailed)
         resumeListening()
       }
     },
-    [consumePendingResponse, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [consumePendingResponse, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   /**
@@ -388,14 +423,18 @@ export function useVoiceConversation({
       onSpeech: () => {
         bargeCapturePendingRef.current = true
         bargedRef.current = true
-        markVoicePlaybackInterrupted()
-        stopVoicePlayback()
+        // Only an audible reply is interrupted here. During model thinking the
+        // pre-roll capture must stay live, but advancing playback state creates
+        // a false cancellation before any audio exists.
 
-        if (busyRef.current) {
-          // Mid-generation: stop the in-flight turn so the captured utterance
-          // becomes the next one instead of queueing behind a stale reply.
-          void onInterruptRef.current?.()
+        if ($voicePlayback.get().status === 'speaking') {
+          markVoicePlaybackInterrupted()
+          stopVoicePlayback()
         }
+
+        // Preserve the capture through the end of the user's utterance. If a
+        // model turn is still running, submitCapturedUtterance() requests its
+        // cancellation only after STT has produced non-empty replacement text.
       },
       onUtterance: audio => {
         bargeCapturePendingRef.current = false

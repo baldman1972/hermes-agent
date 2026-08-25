@@ -116,15 +116,17 @@ export function useComposerVoice({
     }
   }
 
-  const submitVoiceTurn = async (text: string) => {
+  const submitVoiceTurn = async (text: string): Promise<boolean> => {
     if (busy) {
-      return
+      return false
     }
 
     triggerHaptic('submit')
     resetBrowseState(sessionId)
     clearDraft()
     await onSubmit(text)
+
+    return true
   }
 
   const wakePausedRef = useRef(false)

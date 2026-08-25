@@ -2,16 +2,15 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { BargeMonitorCallbacks } from '@/lib/voice-barge-in'
+import { setVoicePlaybackState } from '@/store/voice-playback'
 
 import type { MicRecording } from './use-mic-recorder'
 import { useVoiceConversation } from './use-voice-conversation'
 
-// The full-duplex contract: the barge monitor is live across the WHOLE agent
-// turn — generation (thinking) and playback (speaking) — so speaking over the
-// model interrupts it mid-generation instead of the mic being deaf until TTS
-// starts (the Windows report: interruption "never works" because the deaf
-// window covered generation, and playback bleed made the old monitor's
-// trigger unreachable).
+// The barge monitor is tested across the active agent turn so a captured
+// interruption can be handled coherently with the existing response lifecycle.
+// Its exact policy is kept in production code; these tests assert the observable
+// hand-off semantics.
 
 const monitorCalls: BargeMonitorCallbacks[] = []
 const stopMonitor = vi.fn()
@@ -73,17 +72,24 @@ vi.mock('@/store/notifications', () => ({
 
 interface HookProps {
   busy: boolean
+  onSubmit: (text: string) => Promise<void> | void
 }
 
-function renderConversation(overrides: { onInterrupt?: () => void; transcript?: string } = {}) {
+function renderConversation(
+  overrides: { onInterrupt?: () => void; onSubmit?: (text: string) => Promise<void> | void; transcript?: string } = {}
+) {
   const onInterrupt = overrides.onInterrupt ?? vi.fn()
 
   // Mirrors the real app: submitting a turn makes the agent busy.
   const onBusyChange: { current: (busy: boolean) => void } = { current: () => undefined }
 
-  const onSubmit = vi.fn(async () => {
+  const defaultOnSubmit = vi.fn(async () => {
     onBusyChange.current(true)
   })
+
+  const onSubmit = overrides.onSubmit ?? defaultOnSubmit
+
+  const latestSubmit: { current: (text: string) => Promise<void> | void } = { current: onSubmit }
 
   const onStopWord = vi.fn()
 
@@ -96,21 +102,21 @@ function renderConversation(overrides: { onInterrupt?: () => void; transcript?: 
   )
 
   const hook = renderHook(
-    ({ busy }: HookProps) =>
+    ({ busy, onSubmit: submit }: HookProps) =>
       useVoiceConversation({
         busy,
         consumePendingResponse: vi.fn(),
         enabled: true,
         onInterrupt,
         onStopWord,
-        onSubmit,
+        onSubmit: submit,
         onTranscribeAudio,
         pendingResponse: () => null
       }),
-    { initialProps: { busy: false } }
+    { initialProps: { busy: false, onSubmit } }
   )
 
-  onBusyChange.current = busy => hook.rerender({ busy })
+  onBusyChange.current = busy => hook.rerender({ busy, onSubmit: latestSubmit.current })
 
   return { hook, onInterrupt, onStopWord, onSubmit, onTranscribeAudio }
 }
@@ -138,6 +144,7 @@ describe('useVoiceConversation full-duplex barge-in', () => {
   beforeEach(() => {
     monitorCalls.length = 0
     vi.clearAllMocks()
+    setVoicePlaybackState({ audioElement: null, messageId: null, sequence: 0, source: null, status: 'idle' })
     micHandle.start.mockResolvedValue(undefined)
     micHandle.stop.mockResolvedValue(null)
   })
@@ -157,7 +164,7 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
   })
 
-  it('interrupts the in-flight turn when speech trips mid-generation', async () => {
+  it('waits for the captured utterance before interrupting an in-flight turn', async () => {
     const { hook, onInterrupt } = renderConversation()
 
     await act(async () => {
@@ -166,13 +173,57 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     await enterThinking(hook)
     await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
 
+    const monitor = monitorCalls.at(-1)
+
     act(() => {
-      monitorCalls.at(-1)?.onSpeech()
+      monitor?.onSpeech()
     })
 
-    expect(onInterrupt).toHaveBeenCalledTimes(1)
-    expect(markVoicePlaybackInterrupted).toHaveBeenCalled()
-    expect(stopVoicePlayback).toHaveBeenCalled()
+    // A sustained onset owns the pre-roll recorder but is not yet a complete
+    // user turn. Cancelling here is what made a natural pause turn into a
+    // cascade of interrupted model calls.
+    expect(onInterrupt).not.toHaveBeenCalled()
+    expect(markVoicePlaybackInterrupted).not.toHaveBeenCalled()
+    expect(stopVoicePlayback).not.toHaveBeenCalled()
+
+    await act(async () => {
+      monitor?.onUtterance?.(new Blob(['x'], { type: 'audio/webm' }))
+    })
+
+    await waitFor(() => expect(onInterrupt).toHaveBeenCalledTimes(1))
+  })
+
+  it('uses the latest submit callback after a barge capture settles', async () => {
+    let promoteStaleSubmit: (() => void) | undefined
+    const staleSubmit = vi.fn(async () => promoteStaleSubmit?.())
+    const { hook } = renderConversation({ onSubmit: staleSubmit, transcript: 'actually, do it differently' })
+    promoteStaleSubmit = () => hook.rerender({ busy: true, onSubmit: staleSubmit })
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    await enterThinking(hook)
+
+    // The monitor is created while the original submit closure would reject
+    // work because it saw the old busy=true render.
+    act(() => {
+      hook.rerender({ busy: true, onSubmit: staleSubmit })
+    })
+    await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
+
+    const monitor = monitorCalls.at(-1)
+    act(() => {
+      monitor?.onSpeech()
+    })
+
+    const freshSubmit = vi.fn(async () => undefined)
+    act(() => {
+      hook.rerender({ busy: false, onSubmit: freshSubmit })
+      monitor?.onUtterance?.(new Blob(['x'], { type: 'audio/webm' }))
+    })
+
+    await waitFor(() => expect(freshSubmit).toHaveBeenCalledWith('actually, do it differently'))
+    expect(staleSubmit).toHaveBeenCalledTimes(1)
   })
 
   it('submits the captured interruption once the interrupt settles (busy clears)', async () => {
@@ -191,7 +242,7 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     })
 
     // Interrupt lands → the turn ends → busy flips false.
-    hook.rerender({ busy: false })
+    hook.rerender({ busy: false, onSubmit })
 
     await act(async () => {
       monitor?.onUtterance?.(new Blob(['x'], { type: 'audio/webm' }))
@@ -201,7 +252,7 @@ describe('useVoiceConversation full-duplex barge-in', () => {
   })
 
   it('does not interrupt when speech trips during playback (turn already done)', async () => {
-    const { hook, onInterrupt } = renderConversation()
+    const { hook, onInterrupt, onSubmit } = renderConversation()
 
     await act(async () => {
       await hook.result.current.start()
@@ -210,9 +261,15 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
 
     // Turn finished; playback phase.
-    hook.rerender({ busy: false })
-
     act(() => {
+      hook.rerender({ busy: false, onSubmit })
+      setVoicePlaybackState({
+        audioElement: null,
+        messageId: 'reply',
+        sequence: 1,
+        source: 'voice-conversation',
+        status: 'speaking'
+      })
       monitorCalls.at(-1)?.onSpeech()
     })
 
@@ -234,7 +291,7 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     act(() => {
       monitor?.onSpeech()
     })
-    hook.rerender({ busy: false })
+    hook.rerender({ busy: false, onSubmit })
 
     await act(async () => {
       monitor?.onUtterance?.(new Blob(['s'], { type: 'audio/webm' }))
@@ -247,7 +304,7 @@ describe('useVoiceConversation full-duplex barge-in', () => {
   })
 
   it('re-arms a single monitor per turn (idempotent ensure)', async () => {
-    const { hook } = renderConversation()
+    const { hook, onSubmit } = renderConversation()
 
     await act(async () => {
       await hook.result.current.start()
@@ -258,8 +315,8 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     const armed = monitorCalls.length
 
     // Effect re-runs (busy toggles, status changes) must not open more mics.
-    hook.rerender({ busy: true })
-    hook.rerender({ busy: true })
+    hook.rerender({ busy: true, onSubmit })
+    hook.rerender({ busy: true, onSubmit })
 
     expect(monitorCalls.length).toBe(armed)
   })
