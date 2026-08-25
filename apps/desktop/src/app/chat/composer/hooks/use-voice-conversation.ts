@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
-import { startThinkingSound, stopThinkingSound } from '@/lib/thinking-sound'
+import { stopThinkingSound } from '@/lib/thinking-sound'
 import { monitorSpeechDuringPlayback } from '@/lib/voice-barge-in'
 import {
   markVoicePlaybackInterrupted,
@@ -214,18 +214,15 @@ export function useVoiceConversation({
           setStatus('thinking')
         } catch (error) {
           notifyError(error, voiceCopy.transcriptionFailed)
-
-          if (enabledRef.current && !mutedRef.current && !busyRef.current) {
-            pendingStartRef.current = true
-          }
-
+          pendingStartRef.current = false
           setStatus('idle')
+          onFatalError?.()
         }
       } finally {
         turnClosingRef.current = false
       }
     },
-    [handle, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [handle, onFatalError, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   const startListening = useCallback(async () => {
@@ -403,10 +400,13 @@ export function useVoiceConversation({
         setStatus('thinking')
       } catch (error) {
         notifyError(error, voiceCopy.transcriptionFailed)
-        resumeListening()
+        pendingStartRef.current = false
+        dropSpeechSession()
+        setStatus('idle')
+        onFatalError?.()
       }
     },
-    [consumePendingResponse, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [consumePendingResponse, onFatalError, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   /**
@@ -700,20 +700,13 @@ export function useVoiceConversation({
     return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
   }, [enabled, stopTurn])
 
-  // Ambient "thinking" sound: while the agent works (status 'thinking') no
-  // audio flows, which reads as dead air mid-conversation. Calm bubble blips
-  // fill the gap; they stop the INSTANT speech starts, the mic re-arms, or the
-  // conversation ends. Gated by voice.thinking_sound + the shared sound mute.
+  // Never emit an in-app thinking sound while continuous voice owns the mic.
+  // Windows echo cancellation does not reliably remove same-app WebAudio, so
+  // those blips can trip the generation-phase barge monitor and create an
+  // STT retry loop. Silence is safer than feeding our own output back as user
+  // speech; actual TTS playback has separate phase-aware echo suppression.
   useEffect(() => {
-    if (enabled && !muted && status === 'thinking') {
-      startThinkingSound()
-
-      return stopThinkingSound
-    }
-
     stopThinkingSound()
-
-    return undefined
   }, [enabled, muted, status])
 
   // Drive the loop: when a voice-submitted reply appears, open a live speech

@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { startThinkingSound } from '@/lib/thinking-sound'
 import type { BargeMonitorCallbacks } from '@/lib/voice-barge-in'
 import { setVoicePlaybackState } from '@/store/voice-playback'
 
@@ -82,6 +83,7 @@ interface HookProps {
 
 function renderConversation(
   overrides: {
+    onFatalError?: () => void
     onInterrupt?: () => void
     onSubmit?: (text: string) => Promise<void> | void
     onTranscribeAudio?: (audio: Blob) => Promise<string>
@@ -120,6 +122,7 @@ function renderConversation(
         busy,
         consumePendingResponse: vi.fn(),
         enabled: true,
+        onFatalError: overrides.onFatalError,
         onInterrupt,
         onStopWord,
         onSubmit: submit,
@@ -182,6 +185,46 @@ describe('useVoiceConversation full-duplex barge-in', () => {
       hook.result.current.stopTurn()
     })
     expect(micHandle.stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not play the thinking sound while the barge monitor owns the microphone', async () => {
+    const { hook } = renderConversation()
+
+    await enterThinking(hook)
+
+    expect(monitorCalls).toHaveLength(1)
+    expect(startThinkingSound).not.toHaveBeenCalled()
+  })
+
+  it('stops the voice loop after an STT failure instead of immediately re-arming', async () => {
+    const onFatalError = vi.fn()
+
+    const { hook } = renderConversation({
+      onFatalError,
+      onTranscribeAudio: vi.fn(async () => {
+        throw new Error('provider rejected audio')
+      })
+    })
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    await waitFor(() => expect(hook.result.current.status).toBe('listening'))
+
+    micHandle.stop.mockResolvedValueOnce({
+      audio: new Blob(['noise'], { type: 'audio/webm' }),
+      durationMs: 900,
+      heardSpeech: true
+    })
+
+    await act(async () => {
+      hook.result.current.stopTurn()
+    })
+    await waitFor(() => expect(hook.result.current.status).toBe('idle'))
+    await new Promise(resolve => window.setTimeout(resolve, 20))
+
+    expect(onFatalError).toHaveBeenCalledTimes(1)
+    expect(micHandle.start).toHaveBeenCalledTimes(1)
   })
 
   it('arms the barge monitor during generation (before any reply audio exists)', async () => {
