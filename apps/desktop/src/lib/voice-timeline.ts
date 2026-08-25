@@ -15,5 +15,5 @@ export function traceVoiceTimeline(event: VoiceTimelineEvent, fields: Record<str
     .map(([key, value]) => `${key}=${String(value).replace(/\s+/g, '_')}`)
     .join(' ')
 
-  console.info(`[voice-timeline] t=${Date.now()} event=${event}${details ? ` ${details}` : ''}`)
+  console.warn(`[voice-timeline] t=${Date.now()} event=${event}${details ? ` ${details}` : ''}`)
 }
