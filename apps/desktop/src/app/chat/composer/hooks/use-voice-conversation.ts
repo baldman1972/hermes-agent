@@ -46,6 +46,7 @@ interface VoiceConversationOptions {
 /** How long a barge-triggered interrupt may take to settle before we submit
  *  the captured utterance anyway. */
 const INTERRUPT_SETTLE_TIMEOUT_MS = 5_000
+let voiceControllerSequence = 0
 
 export function useVoiceConversation({
   busy,
@@ -62,6 +63,7 @@ export function useVoiceConversation({
   const { t } = useI18n()
   const voiceCopy = t.notifications.voice
   const { handle, level } = useMicRecorder(voiceCopy)
+  const [controllerId] = useState(() => ++voiceControllerSequence)
   const [status, setStatus] = useState<ConversationStatus>('idle')
   const [muted, setMuted] = useState(false)
   const turnTimeoutRef = useRef<number | null>(null)
@@ -150,7 +152,7 @@ export function useVoiceConversation({
       }
 
       turnClosingRef.current = true
-      traceVoiceTimeline(forceTranscribe ? 'endpoint_explicit' : 'endpoint_silence')
+      traceVoiceTimeline(forceTranscribe ? 'endpoint_explicit' : 'endpoint_silence', { controller: controllerId })
       clearTurnTimeout()
       setStatus('transcribing')
 
@@ -168,9 +170,9 @@ export function useVoiceConversation({
         }
 
         try {
-          traceVoiceTimeline('stt_start', { mode: 'normal' })
+          traceVoiceTimeline('stt_start', { controller: controllerId, mode: 'normal' })
           const transcript = (await onTranscribeAudio(result.audio)).trim()
-          traceVoiceTimeline('stt_done', { chars: transcript.length, mode: 'normal' })
+          traceVoiceTimeline('stt_done', { chars: transcript.length, controller: controllerId, mode: 'normal' })
 
           if (!transcript) {
             if (enabledRef.current) {
@@ -210,7 +212,7 @@ export function useVoiceConversation({
             return
           }
 
-          traceVoiceTimeline('submit_accepted', { chars: transcript.length, mode: 'normal' })
+          traceVoiceTimeline('submit_accepted', { chars: transcript.length, controller: controllerId, mode: 'normal' })
           setStatus('thinking')
         } catch (error) {
           notifyError(error, voiceCopy.transcriptionFailed)
@@ -222,7 +224,7 @@ export function useVoiceConversation({
         turnClosingRef.current = false
       }
     },
-    [handle, onFatalError, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [controllerId, handle, onFatalError, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   const startListening = useCallback(async () => {
@@ -267,7 +269,7 @@ export function useVoiceConversation({
         },
         onSilence: () => void handleTurn()
       })
-      traceVoiceTimeline('capture_start', { silence_ms: VOICE_TURN_SILENCE_MS })
+      traceVoiceTimeline('capture_start', { controller: controllerId, silence_ms: VOICE_TURN_SILENCE_MS })
       setStatus('listening')
       // Clear any prior turn-timeout before arming a fresh one. Each listen
       // cycle reassigns turnTimeoutRef; without clearing first, a stale 60s
@@ -282,7 +284,7 @@ export function useVoiceConversation({
       setStatus('idle')
       onFatalError?.()
     }
-  }, [handle, handleTurn, onFatalError, voiceCopy.couldNotStartSession, voiceCopy.microphoneFailed])
+  }, [controllerId, handle, handleTurn, onFatalError, voiceCopy.couldNotStartSession, voiceCopy.microphoneFailed])
 
   const settleAfterSpeech = useCallback(
     (barged: boolean, stoppedDuringSetup = false) => {
@@ -347,9 +349,9 @@ export function useVoiceConversation({
       setStatus('transcribing')
 
       try {
-        traceVoiceTimeline('stt_start', { mode: 'barge' })
+        traceVoiceTimeline('stt_start', { controller: controllerId, mode: 'barge' })
         const transcript = (await onTranscribeAudio(audio)).trim()
-        traceVoiceTimeline('stt_done', { chars: transcript.length, mode: 'barge' })
+        traceVoiceTimeline('stt_done', { chars: transcript.length, controller: controllerId, mode: 'barge' })
 
         if (!transcript) {
           resumeListening()
@@ -396,7 +398,7 @@ export function useVoiceConversation({
           return
         }
 
-        traceVoiceTimeline('submit_accepted', { chars: transcript.length, mode: 'barge' })
+        traceVoiceTimeline('submit_accepted', { chars: transcript.length, controller: controllerId, mode: 'barge' })
         setStatus('thinking')
       } catch (error) {
         notifyError(error, voiceCopy.transcriptionFailed)
@@ -406,7 +408,7 @@ export function useVoiceConversation({
         onFatalError?.()
       }
     },
-    [consumePendingResponse, onFatalError, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [consumePendingResponse, controllerId, onFatalError, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   /**
@@ -428,11 +430,13 @@ export function useVoiceConversation({
       return
     }
 
+    traceVoiceTimeline('monitor_arm', { controller: controllerId })
     stopBargeMonitorRef.current = monitorSpeechDuringPlayback({
       isPlaying: () => $voicePlayback.get().status === 'speaking',
       onSpeech: () => {
         bargeCapturePendingRef.current = true
         bargedRef.current = true
+        traceVoiceTimeline('speech_detected', { controller: controllerId })
         // Only an audible reply is interrupted here. During model thinking the
         // pre-roll capture must stay live, but advancing playback state creates
         // a false cancellation before any audio exists.
@@ -448,12 +452,13 @@ export function useVoiceConversation({
       },
       onUtterance: audio => {
         stopBargeMonitorRef.current = null
+        traceVoiceTimeline('utterance_ready', { bytes: audio?.size ?? 0, controller: controllerId })
         void submitCapturedUtterance(audio).finally(() => {
           bargeCapturePendingRef.current = false
         })
       }
     })
-  }, [submitCapturedUtterance])
+  }, [controllerId, submitCapturedUtterance])
 
   /** Push any new reply text into the live session; finish when complete. */
   const feedSpeechSession = useCallback(
@@ -529,7 +534,8 @@ export function useVoiceConversation({
       const initialResponse = pendingResponse()
 
       traceVoiceTimeline('llm_text_available', {
-        chars: initialResponse?.id === responseId ? initialResponse.text.length : 0
+        chars: initialResponse?.id === responseId ? initialResponse.text.length : 0,
+        controller: controllerId
       })
       responseIdRef.current = responseId
       spokenSourceLengthRef.current = 0
@@ -612,7 +618,7 @@ export function useVoiceConversation({
         settleAfterSpeech(bargedRef.current)
       })()
     },
-    [ensureBargeMonitor, feedSpeechSession, openFallbackSpeech, pendingResponse, settleAfterSpeech]
+    [controllerId, ensureBargeMonitor, feedSpeechSession, openFallbackSpeech, pendingResponse, settleAfterSpeech]
   )
 
   const start = useCallback(async () => {

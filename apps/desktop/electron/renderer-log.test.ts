@@ -24,6 +24,20 @@ describe('formatRendererConsoleLine', () => {
     expect(formatRendererConsoleLine('main', { level: 1, message: 'x', sourceUrl: 's', lineNumber: 1 })).toBeNull()
     expect(formatRendererConsoleLine('main', 2, 'warn', 1, 's')).toBeNull()
   })
+
+  it('persists warning-level voice timeline diagnostics without opening the general warning floodgate', () => {
+    const line = formatRendererConsoleLine('main', {
+      level: 2,
+      message: '[voice-timeline] t=123 event=stt_start mode=barge',
+      sourceUrl: 'file:///app/index.js',
+      lineNumber: 17
+    })
+
+    expect(line).toBe(
+      '[renderer console:main] [voice-timeline] t=123 event=stt_start mode=barge (file:///app/index.js:17)'
+    )
+    expect(formatRendererConsoleLine('main', 2, 'ordinary warning', 1, 's')).toBeNull()
+  })
 })
 
 describe('attachRendererConsoleCapture', () => {

@@ -31,7 +31,8 @@ interface WindowLike {
 }
 
 /** Normalize Electron's two `console-message` signatures into one line, or
- *  null for non-error levels. Canonical (Electron 36+): `(event, details)`;
+ *  null for non-error levels except explicitly persisted diagnostics.
+ *  Canonical (Electron 36+): `(event, details)`;
  *  deprecated positional: `(event, level, message, line, sourceId)`.
  *  `level` is numeric 0..3, where 3 === error. */
 export function formatRendererConsoleLine(
@@ -46,13 +47,17 @@ export function formatRendererConsoleLine(
 
   const level = details ? details.level : detailsOrLevel
 
-  if (level !== 3) {
-    return null
-  }
-
   const text = details ? details.message : message
   const src = details ? details.sourceUrl : sourceId
   const lineNo = details ? details.lineNumber : line
+
+  // Voice timing is intentionally emitted at warning level so DevTools still
+  // distinguishes it from failures. Persist only this namespaced diagnostic;
+  // accepting every warning would flood desktop.log with Chromium/library
+  // noise and could capture unrelated page output.
+  if (level !== 3 && !(level === 2 && String(text).startsWith('[voice-timeline]'))) {
+    return null
+  }
 
   return `[renderer console:${label}] ${String(text)} (${String(src)}:${String(lineNo)})`
 }
