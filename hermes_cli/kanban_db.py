@@ -10706,6 +10706,52 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
         _log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
+def _scrub_parent_profile_env(env: dict[str, str], profile_home: str) -> None:
+    """Remove default-profile ``.env`` keys before a named worker starts.
+
+    The gateway is a long-lived process that has already loaded the default
+    profile's ``.env``.  A Kanban worker for a named profile must not inherit
+    those credentials or endpoint overrides: inherited values win over the
+    worker profile's own dotenv/config during child startup.  Remove only keys
+    declared by the parent profile's dotenv; keep ordinary process environment
+    (PATH, TEMP, OS metadata, etc.).  The child then loads its own ``.env``.
+    """
+    profile_path = Path(profile_home)
+    if profile_path.parent.name != "profiles":
+        return  # default-profile worker: parent and child intentionally match
+    parent_env = profile_path.parent.parent / ".env"
+    try:
+        import codecs
+        import io
+        from dotenv import dotenv_values
+
+        try:
+            parsed = dotenv_values(
+                parent_env,
+                encoding="utf-8-sig",
+                interpolate=False,
+            )
+        except UnicodeDecodeError:
+            raw = parent_env.read_bytes()
+            if raw.startswith(codecs.BOM_UTF8):
+                raw = raw[len(codecs.BOM_UTF8) :]
+            parsed = dotenv_values(
+                stream=io.StringIO(raw.decode("latin-1")),
+                interpolate=False,
+            )
+        declared_keys = {key for key in parsed if key}
+    except (OSError, ValueError):
+        return
+    if os.name == "nt":
+        declared_windows = {key.casefold() for key in declared_keys}
+        for inherited_key in list(env):
+            if inherited_key.casefold() in declared_windows:
+                env.pop(inherited_key, None)
+    else:
+        for key in declared_keys:
+            env.pop(key, None)
+
+
 def _default_spawn(
     task: Task,
     workspace: str,
@@ -10752,7 +10798,9 @@ def _default_spawn(
     # being invisible to kanban workers.
     from hermes_cli.profiles import resolve_profile_env
     try:
-        env["HERMES_HOME"] = resolve_profile_env(profile_arg)
+        profile_home = resolve_profile_env(profile_arg)
+        _scrub_parent_profile_env(env, profile_home)
+        env["HERMES_HOME"] = profile_home
     except FileNotFoundError:
         # Profile dir doesn't exist — defer resolution to the CLI's
         # _apply_profile_override() via HERMES_PROFILE (set below).
