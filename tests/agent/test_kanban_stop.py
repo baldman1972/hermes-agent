@@ -74,8 +74,167 @@ def test_no_nudge_after_kanban_complete(clear_kanban_env):
     assert build_kanban_stop_nudge(messages=messages) is None
 
 
+@pytest.mark.parametrize(
+    "tool_name",
+    ["kanban_request_review", "kanban_request_changes"],
+)
+def test_no_nudge_after_review_lifecycle_transition(clear_kanban_env, tool_name):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_review")
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "review-1",
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "name": tool_name,
+            "tool_call_id": "review-1",
+            "content": "ok",
+        },
+    ]
+
+    assert session_called_kanban_terminal(messages) is True
+    assert build_kanban_stop_nudge(messages=messages) is None
 
 
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "kanban_complete",
+        "kanban_block",
+        "kanban_request_review",
+        "kanban_request_changes",
+    ],
+)
+def test_failed_terminal_tool_does_not_suppress_nudge(
+    clear_kanban_env, tool_name
+):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_failed_terminal")
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "terminal-1",
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "name": tool_name,
+            "tool_call_id": "terminal-1",
+            "content": '{"error":"ownership or validation failure"}',
+        },
+    ]
+
+    assert session_called_kanban_terminal(messages) is False
+    assert build_kanban_stop_nudge(messages=messages) is not None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Error: Invalid JSON arguments. Please retry with valid JSON.",
+        "Skipped: another tool call in this turn used an invalid name.",
+        "Error executing tool: database is locked",
+        "unexpected unstructured response",
+        '{"ok":false}',
+        '{"success":false}',
+        '{"task_id":"t_missing_explicit_success"}',
+    ],
+)
+def test_unconfirmed_terminal_result_does_not_suppress_nudge(
+    clear_kanban_env, content
+):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_unconfirmed_terminal")
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "review-unconfirmed",
+                    "type": "function",
+                    "function": {
+                        "name": "kanban_request_review",
+                        "arguments": "{}",
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "name": "kanban_request_review",
+            "tool_call_id": "review-unconfirmed",
+            "content": content,
+        },
+    ]
+
+    assert session_called_kanban_terminal(messages) is False
+    assert build_kanban_stop_nudge(messages=messages) is not None
+
+
+def test_terminal_result_can_be_linked_by_tool_call_id(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_linked_terminal")
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "review-linked",
+                    "type": "function",
+                    "function": {
+                        "name": "kanban_request_review",
+                        "arguments": "{}",
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "review-linked",
+            "content": '{"ok":true,"task_id":"t_linked_terminal"}',
+        },
+    ]
+
+    assert session_called_kanban_terminal(messages) is True
+    assert build_kanban_stop_nudge(messages=messages) is None
+
+
+def test_terminal_invocation_without_result_does_not_suppress_nudge(
+    clear_kanban_env,
+):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_missing_result")
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "review-no-result",
+                    "type": "function",
+                    "function": {
+                        "name": "kanban_request_review",
+                        "arguments": "{}",
+                    },
+                }
+            ],
+        },
+    ]
+
+    assert session_called_kanban_terminal(messages) is False
+    assert build_kanban_stop_nudge(messages=messages) is not None
 
 
 # ── Integration: agent nudge + dispatcher bounded retry ──────────────
