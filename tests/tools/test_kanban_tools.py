@@ -416,6 +416,69 @@ def test_create_happy_path(worker_env):
         conn.close()
 
 
+def test_create_exposes_runtime_retry_and_model_overrides(worker_env):
+    from tools import kanban_tools as kt
+
+    assert "max_retries" in kt.KANBAN_CREATE_SCHEMA["parameters"]["properties"]
+    out = kt._handle_create({
+        "title": "bounded model task",
+        "assignee": "peer",
+        "max_runtime_seconds": 90,
+        "max_retries": 4,
+        "model": "replacement-model",
+        "provider": "replacement-provider",
+    })
+    d = json.loads(out)
+    assert d["ok"] is True
+
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, d["task_id"])
+        assert task.max_runtime_seconds == 90
+        assert task.max_retries == 4
+        assert task.model_override == "replacement-model"
+        assert task.provider_override == "replacement-provider"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, 1.5, True, "1.5", "not-an-integer"],
+)
+def test_create_rejects_invalid_max_retries(worker_env, value):
+    from tools import kanban_tools as kt
+
+    out = kt._handle_create({
+        "title": "invalid retry limit",
+        "assignee": "peer",
+        "max_retries": value,
+    })
+
+    assert json.loads(out) == {"error": "max_retries must be an integer >= 1"}
+
+
+def test_create_accepts_integer_string_max_retries(worker_env):
+    from tools import kanban_tools as kt
+
+    out = kt._handle_create({
+        "title": "serialized retry limit",
+        "assignee": "peer",
+        "max_retries": "3",
+    })
+    d = json.loads(out)
+    assert d["ok"] is True
+
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, d["task_id"])
+        assert task.max_retries == 3
+    finally:
+        conn.close()
+
+
 def test_link_happy_path(worker_env):
     from hermes_cli import kanban_db as kb
     conn = kb.connect()

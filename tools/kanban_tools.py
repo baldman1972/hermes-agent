@@ -1396,6 +1396,24 @@ def _handle_create(args: dict, **kw) -> str:
         return tool_error(bool_error)
     idempotency_key = args.get("idempotency_key")
     max_runtime_seconds = args.get("max_runtime_seconds")
+    max_retries_raw = args.get("max_retries")
+    max_retries = None
+    if max_retries_raw is not None:
+        # JSON Schema declares an integer. Be slightly tolerant of providers
+        # that serialize tool arguments as strings, but never truncate floats
+        # (for example 1.5 -> 1) or accept bool, which is an int subclass in
+        # Python. A silently lowered circuit-breaker limit can block a task
+        # earlier than the caller requested.
+        if isinstance(max_retries_raw, bool) or not isinstance(
+            max_retries_raw, (int, str)
+        ):
+            return tool_error("max_retries must be an integer >= 1")
+        try:
+            max_retries = int(max_retries_raw)
+        except (TypeError, ValueError):
+            return tool_error("max_retries must be an integer >= 1")
+        if max_retries < 1:
+            return tool_error("max_retries must be an integer >= 1")
     initial_status = args.get("initial_status") or "running"
     skills = args.get("skills")
     if isinstance(skills, str):
@@ -1452,6 +1470,7 @@ def _handle_create(args: dict, **kw) -> str:
                     if max_runtime_seconds is not None else None
                 ),
                 skills=skills,
+                max_retries=max_retries,
                 model_override=model_override,
                 provider_override=provider_override,
                 goal_mode=goal_mode,
@@ -2235,6 +2254,15 @@ KANBAN_CREATE_SCHEMA = {
                     "Per-task runtime cap. When exceeded, the "
                     "dispatcher SIGTERMs the worker and re-queues the "
                     "task with outcome='timed_out'."
+                ),
+            },
+            "max_retries": {
+                "type": "integer",
+                "minimum": 1,
+                "description": (
+                    "Per-task consecutive-failure circuit-breaker limit. "
+                    "1 blocks on the first failed attempt; 2 allows one retry. "
+                    "Omit to use kanban.failure_limit from config."
                 ),
             },
             "initial_status": {
