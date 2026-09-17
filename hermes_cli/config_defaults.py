@@ -2587,6 +2587,11 @@ DEFAULT_CONFIG = {
     # each claimable ready task. One dispatcher per profile is sufficient;
     # running more than one on the same kanban.db will race for claims.
     "kanban": {
+        # Optional per-profile board pin for ordinary chat sessions. An explicit
+        # HERMES_KANBAN_BOARD still wins; an absent/deleted board falls back to
+        # the shared current-board pointer. This lets specialist profiles stay
+        # on their own board without globally switching every other session.
+        "default_board": "",
         # Auto-subscribe the originating gateway/TUI session to task
         # completion + block events when ``kanban_create`` is called from
         # inside a session that has a persistent delivery channel. The

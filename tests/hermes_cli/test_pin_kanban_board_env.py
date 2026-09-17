@@ -36,12 +36,103 @@ def _isolate_kanban_board_env():
 def test_pin_writes_resolved_board_when_env_unset(monkeypatch):
     main_mod = importlib.import_module("hermes_cli.main")
 
+    import hermes_cli.config as config_mod
     import hermes_cli.kanban_db as kdb
+    monkeypatch.setattr(config_mod, "load_config", lambda: {"kanban": {}})
     monkeypatch.setattr(kdb, "get_current_board", lambda: "space")
 
     main_mod._pin_kanban_board_env()
 
     assert main_mod.os.environ.get("HERMES_KANBAN_BOARD") == "space"
+
+
+def test_profile_default_board_overrides_global_current(monkeypatch):
+    main_mod = importlib.import_module("hermes_cli.main")
+
+    import hermes_cli.config as config_mod
+    import hermes_cli.kanban_db as kdb
+
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda: {"kanban": {"default_board": "astra-main"}},
+    )
+    monkeypatch.setattr(kdb, "board_exists", lambda board: board == "astra-main")
+    monkeypatch.setattr(
+        kdb,
+        "get_current_board",
+        lambda: (_ for _ in ()).throw(AssertionError("global current must not win")),
+    )
+
+    main_mod._pin_kanban_board_env()
+
+    assert main_mod.os.environ["HERMES_KANBAN_BOARD"] == "astra-main"
+
+
+def test_missing_profile_default_board_falls_back_to_global_current(monkeypatch):
+    main_mod = importlib.import_module("hermes_cli.main")
+
+    import hermes_cli.config as config_mod
+    import hermes_cli.kanban_db as kdb
+
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda: {"kanban": {"default_board": "deleted-board"}},
+    )
+    monkeypatch.setattr(kdb, "board_exists", lambda _board: False)
+    monkeypatch.setattr(kdb, "get_current_board", lambda: "default")
+
+    main_mod._pin_kanban_board_env()
+
+    assert main_mod.os.environ["HERMES_KANBAN_BOARD"] == "default"
+
+
+@pytest.mark.parametrize(
+    "loaded_config",
+    [
+        {"kanban": "legacy"},
+        ["not", "a", "mapping"],
+    ],
+)
+def test_malformed_profile_config_still_pins_global_current(
+    monkeypatch, loaded_config
+):
+    main_mod = importlib.import_module("hermes_cli.main")
+
+    import hermes_cli.config as config_mod
+    import hermes_cli.kanban_db as kdb
+
+    monkeypatch.setattr(config_mod, "load_config", lambda: loaded_config)
+    monkeypatch.setattr(kdb, "get_current_board", lambda: "space")
+
+    main_mod._pin_kanban_board_env()
+
+    assert main_mod.os.environ["HERMES_KANBAN_BOARD"] == "space"
+
+
+def test_profile_config_read_failure_still_pins_global_current(monkeypatch):
+    main_mod = importlib.import_module("hermes_cli.main")
+
+    import hermes_cli.config as config_mod
+    import hermes_cli.kanban_db as kdb
+
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda: (_ for _ in ()).throw(OSError("unreadable config")),
+    )
+    monkeypatch.setattr(kdb, "get_current_board", lambda: "space")
+
+    main_mod._pin_kanban_board_env()
+
+    assert main_mod.os.environ["HERMES_KANBAN_BOARD"] == "space"
+
+
+def test_default_board_is_declared_in_config_schema():
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    assert DEFAULT_CONFIG["kanban"]["default_board"] == ""
 
 
 def test_pin_does_not_overwrite_existing_env(monkeypatch):

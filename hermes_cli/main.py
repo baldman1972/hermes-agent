@@ -2859,8 +2859,36 @@ def _pin_kanban_board_env() -> None:
     if os.environ.get("HERMES_KANBAN_BOARD"):
         return
     try:
-        from hermes_cli.kanban_db import get_current_board
+        from hermes_cli.config import load_config
+        from hermes_cli.kanban_db import (
+            _normalize_board_slug,
+            board_exists,
+            get_current_board,
+        )
+    except Exception:
+        return
 
+    # A malformed or temporarily unreadable profile config must not disable
+    # the pre-existing current-board pin. Treat the profile preference as an
+    # optional layer, then resolve the shared fallback independently.
+    try:
+        loaded = load_config() or {}
+        kanban_cfg = loaded.get("kanban") if isinstance(loaded, dict) else {}
+        if not isinstance(kanban_cfg, dict):
+            kanban_cfg = {}
+        preferred = str(kanban_cfg.get("default_board") or "").strip()
+        if preferred:
+            try:
+                preferred = _normalize_board_slug(preferred) or ""
+            except ValueError:
+                preferred = ""
+            if preferred and board_exists(preferred):
+                os.environ["HERMES_KANBAN_BOARD"] = preferred
+                return
+    except Exception:
+        pass
+
+    try:
         os.environ["HERMES_KANBAN_BOARD"] = get_current_board()
     except Exception:
         pass
